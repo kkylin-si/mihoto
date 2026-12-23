@@ -4,6 +4,52 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use nix::unistd::{Group, Uid, User};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ServiceOwner {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl ServiceOwner {
+    fn parse(properties: &str) -> Result<Self> {
+        let property = |prefix: &str| {
+            properties
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix))
+                .with_context(|| format!("systemctl show omitted {prefix}"))
+        };
+        let user = property("User=")?;
+        let group = property("Group=")?;
+        // An empty User defaults to root. An empty Group uses the user's primary group.
+        let user = if user.is_empty() { "root" } else { user };
+        let (uid, primary_group) = match user.parse::<u32>() {
+            Ok(uid) if !group.is_empty() => (uid, None),
+            id => {
+                let account = match id {
+                    Ok(uid) => User::from_uid(Uid::from_raw(uid))?,
+                    Err(_) => User::from_name(user)?,
+                }
+                .with_context(|| format!("unknown service user {user}"))?;
+                (account.uid.as_raw(), Some(account.gid.as_raw()))
+            }
+        };
+        let gid = if group.is_empty() {
+            primary_group.context("missing primary group")?
+        } else if let Ok(gid) = group.parse::<u32>() {
+            gid
+        } else {
+            Group::from_name(group)?
+                .with_context(|| format!("unknown service group {group}"))?
+                .gid
+                .as_raw()
+        };
+        anyhow::ensure!(gid != u32::MAX, "invalid service group {group}");
+        anyhow::ensure!(uid != u32::MAX, "invalid service user {user}");
+        Ok(Self { uid, gid })
+    }
+}
 
 pub struct Systemctl {
     systemctl: Command,
@@ -40,6 +86,31 @@ pub(crate) fn command_script(dir: &Path, name: &str, body: &str) -> std::path::P
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn service_owner_handles_defaults_names_numeric_ids_and_missing_properties() {
+        for properties in ["User=\nGroup=\n", "Group=root\nUser=root", "User=0\nGroup="] {
+            assert_eq!(
+                ServiceOwner::parse(properties).unwrap(),
+                ServiceOwner { uid: 0, gid: 0 }
+            );
+        }
+        assert_eq!(
+            ServiceOwner::parse("Group=22222\nUser=11111").unwrap(),
+            ServiceOwner {
+                uid: 11111,
+                gid: 22222
+            }
+        );
+        for properties in [
+            "User=root",
+            "Group=root",
+            "User=\nGroup=4294967295",
+            "User=4294967295\nGroup=1",
+        ] {
+            assert!(ServiceOwner::parse(properties).is_err());
+        }
+    }
 
     #[test]
     fn builder_preserves_exact_argument_order() {
@@ -290,6 +361,21 @@ impl Systemctl {
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
+    }
+
+    pub(crate) fn service_owner(program: &Path, service: &str) -> Result<ServiceOwner> {
+        let output = Command::new(program)
+            .args(["show", service, "-p", "User", "-p", "Group"])
+            .output()
+            .with_context(|| format!("failed to query service owner for {service}"))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "systemctl show {service} exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        ServiceOwner::parse(std::str::from_utf8(&output.stdout)?)
+            .with_context(|| format!("failed to resolve service owner for {service}"))
     }
 
     pub fn property_u64_with_program(program: &Path, service: &str, property: &str) -> Result<u64> {

@@ -3,7 +3,7 @@ use crate::infrastructure::config_source::{check_subscription_source, fetch_conf
 use crate::infrastructure::config_store::apply_mihomo_override;
 use crate::infrastructure::download::{mihomo_user_agent, DETAIL_PREFIX};
 use crate::infrastructure::filesystem::try_decode_base64_file_inplace;
-use crate::infrastructure::systemctl::Systemctl;
+use crate::infrastructure::systemctl::{ServiceOwner, Systemctl};
 
 use std::fs;
 use std::os::unix::prelude::PermissionsExt;
@@ -41,15 +41,36 @@ struct FileBackup {
     previous: Option<NamedTempFile>,
 }
 
+fn set_config_owner(file: &fs::File, owner: ServiceOwner) -> Result<()> {
+    std::os::unix::fs::fchown(file, Some(owner.uid), Some(owner.gid)).with_context(|| {
+        format!(
+            "failed to set Mihomo config owner to {}:{}",
+            owner.uid, owner.gid
+        )
+    })
+}
+
 impl ConfigTransaction {
-    fn prepare(&mut self, staged: NamedTempFile, target: &Path) -> Result<()> {
+    fn prepare(
+        &mut self,
+        staged: NamedTempFile,
+        target: &Path,
+        owner: Option<ServiceOwner>,
+    ) -> Result<()> {
         let previous = if target.try_exists()? {
             let file = private_copy(target, target.parent().context("missing config directory")?)?;
+            // Rollback also publishes a new inode, which must be readable by the service.
+            if let Some(owner) = owner {
+                set_config_owner(file.as_file(), owner)?;
+            }
             file.as_file().sync_all()?;
             Some(file)
         } else {
             None
         };
+        if let Some(owner) = owner {
+            set_config_owner(staged.as_file(), owner)?;
+        }
         staged.as_file().sync_all()?;
         self.pending.push((
             staged,
@@ -274,7 +295,7 @@ mod tests {
             let staged = mihoto
                 .stage_config(Some(private_copy(&source, dir.path()).unwrap()))
                 .unwrap();
-            let mut backup = mihoto.prepare_config_install(staged).unwrap();
+            let mut backup = mihoto.prepare_config_install(staged, None).unwrap();
             backup.install().unwrap();
             for file in &backup.installed {
                 if let Some(file) = &file.previous {
@@ -308,7 +329,9 @@ mod tests {
         // Simulate a rename failure after committing the first file.
         write_executable(Path::new(&mihoto.mihomo_target_binary_path), "exit 0");
         fs::remove_file(staged.effective.path()).unwrap();
-        let error = mihoto.validate_and_install_config(staged).unwrap_err();
+        let error = mihoto
+            .validate_and_install_config(staged, None)
+            .unwrap_err();
         assert!(error.to_string().contains("failed to install"));
         assert_eq!(fs::read_to_string(snapshot).unwrap(), "port: 123\n");
         assert!(!Path::new(&mihoto.mihomo_target_config_path).exists());
@@ -381,7 +404,7 @@ impl Mihoto {
     ) -> Result<UpdateOutcome> {
         let was_active =
             Systemctl::try_is_active_with_program(systemctl_program, "mihomo.service")?;
-        let backup = self.update_config(client).await?;
+        let backup = self.update_config(client, Some(systemctl_program)).await?;
         if !was_active {
             return Ok(UpdateOutcome::KeptInactive);
         }
@@ -489,9 +512,13 @@ impl Mihoto {
         self.stage_config(Some(snapshot))
     }
 
-    fn validate_and_install_config(&self, staged: StagedConfig) -> Result<ConfigTransaction> {
+    fn validate_and_install_config(
+        &self,
+        staged: StagedConfig,
+        program: Option<&Path>,
+    ) -> Result<ConfigTransaction> {
         self.validate_mihomo_config(staged.effective.path())?;
-        let mut transaction = self.prepare_config_install(staged)?;
+        let mut transaction = self.prepare_config_install(staged, program)?;
         if let Err(error) = transaction.install() {
             return match transaction.restore() {
                 Ok(_) => Err(error),
@@ -501,7 +528,15 @@ impl Mihoto {
         Ok(transaction)
     }
 
-    pub(super) fn prepare_config_install(&self, staged: StagedConfig) -> Result<ConfigTransaction> {
+    pub(super) fn prepare_config_install(
+        &self,
+        staged: StagedConfig,
+        program: Option<&Path>,
+    ) -> Result<ConfigTransaction> {
+        // Init installs its own root unit later. Updates and apply use the loaded unit.
+        let owner = program
+            .map(|p| Systemctl::service_owner(p, "mihomo.service"))
+            .transpose()?;
         let target = Path::new(&self.mihomo_target_config_path);
         let mut transaction = ConfigTransaction {
             had_previous_config: target.try_exists()?,
@@ -511,12 +546,20 @@ impl Mihoto {
         // A changed upstream value may be hidden by an override today and
         // become visible on a later apply. Always commit a fresh snapshot.
         if let Some(snapshot) = staged.snapshot {
-            transaction.prepare(snapshot, &self.snapshot_path())?;
+            transaction.prepare(snapshot, &self.snapshot_path(), None)?;
         }
         if transaction.had_previous_config && same_config(target, staged.effective.path())? {
-            fs::set_permissions(target, fs::Permissions::from_mode(0o600))?;
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(target)?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            if let Some(owner) = owner {
+                set_config_owner(&file, owner)?;
+            }
         } else {
-            transaction.prepare(staged.effective, target)?;
+            transaction.prepare(staged.effective, target, owner)?;
         }
         Ok(transaction)
     }
@@ -540,7 +583,7 @@ impl Mihoto {
             binary.config = Some(staged);
             return Ok((StageStatus::Installed, None));
         }
-        let backup = self.validate_and_install_config(staged)?;
+        let backup = self.validate_and_install_config(staged, None)?;
         if backup.installed.is_empty() {
             Ok((
                 StageStatus::Skipped("config already current".to_string()),
@@ -551,9 +594,13 @@ impl Mihoto {
         }
     }
 
-    pub(super) async fn update_config(&self, client: &Client) -> Result<ConfigTransaction> {
+    pub(super) async fn update_config(
+        &self,
+        client: &Client,
+        program: Option<&Path>,
+    ) -> Result<ConfigTransaction> {
         let staged = self.stage_downloaded_config(client, None).await?;
-        let backup = self.validate_and_install_config(staged)?;
+        let backup = self.validate_and_install_config(staged, program)?;
         println!(
             "{} Refreshed the subscription and rebuilt the Mihomo configuration",
             DETAIL_PREFIX.cyan()
@@ -586,7 +633,8 @@ impl Mihoto {
             anyhow::bail!("missing unmerged subscription snapshot; run `{command}` first");
         }
         self.ensure_config_root_secure()?;
-        let backup = self.validate_and_install_config(self.stage_config(None)?)?;
+        let backup =
+            self.validate_and_install_config(self.stage_config(None)?, Some(systemctl_program))?;
         let message = if backup.installed.is_empty() {
             "Mihomo configuration unchanged"
         } else {

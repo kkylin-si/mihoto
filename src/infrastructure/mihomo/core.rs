@@ -169,7 +169,12 @@ impl Mihoto {
         let mut backup = CoreInstallBackup {
             binary: backup_file(target)?,
             config: config
-                .map(|staged| self.prepare_config_install(staged))
+                .map(|staged| {
+                    self.prepare_config_install(
+                        staged,
+                        (mode == InstallMode::Update).then_some(systemctl_program),
+                    )
+                })
                 .transpose()?,
             service,
             was_active,
@@ -744,6 +749,7 @@ is-active)
 is-enabled) exit 1 ;;
 daemon-reload) exit 0 ;;
 show)
+    if [ "$3" = -p ]; then printf 'User=%s\nGroup=%s\n' "$(id -u)" "$(id -g)"; exit 0; fi
     if $new && [ "$failure" = loop ] && [ "$count" -gt 0 ]; then echo 1; else echo 0; fi ;;
 stop)
     if [ "$failure" = replace ]; then
@@ -1006,7 +1012,10 @@ esac
                             UpdateOutcome::KeptInactive
                         }
                     );
-                    assert_eq!(calls, "is-active --quiet mihomo.service\n");
+                    assert_eq!(
+                        calls,
+                        "is-active --quiet mihomo.service\nshow mihomo.service -p User -p Group\n"
+                    );
                 }
             }
         }
@@ -1069,7 +1078,7 @@ esac
         assert_eq!(fs::read_to_string(snapshot).unwrap(), "rules: []\n");
         assert_eq!(
             fs::read_to_string(dir.path().join("calls")).unwrap(),
-            "is-active --quiet mihomo.service\n"
+            "is-active --quiet mihomo.service\nshow mihomo.service -p User -p Group\n"
         );
     }
 
@@ -1174,7 +1183,10 @@ esac
                 }
             } else {
                 assert_eq!(result.unwrap(), UpdateOutcome::KeptInactive);
-                assert_eq!(calls, "is-active --quiet mihomo.service\n");
+                assert_eq!(
+                    calls,
+                    "is-active --quiet mihomo.service\nshow mihomo.service -p User -p Group\n"
+                );
             }
         }
     }
