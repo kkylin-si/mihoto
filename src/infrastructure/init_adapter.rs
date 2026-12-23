@@ -40,11 +40,16 @@ impl InitOperations for (&Mihoto, &Client) {
         force: bool,
         binary: Option<&mut Self::BinaryHandle>,
     ) -> impl Future<Output = Result<(StageStatus, Option<ConfigTransaction>)>> {
-        self.0.ensure_subscription_config(self.1, force, binary)
+        self.0
+            .ensure_subscription_config(self.1, force, binary, std::path::Path::new("systemctl"))
     }
 
     fn rollback_config_install(&self, backup: ConfigTransaction) -> Result<()> {
-        backup.restore().map(|_| ())
+        if backup.restore()? {
+            self.0
+                .sync_service_config_owner(std::path::Path::new("systemctl"))?;
+        }
+        Ok(())
     }
 
     fn ensure_geodata(&self, force: bool) -> impl Future<Output = Result<StageStatus>> {

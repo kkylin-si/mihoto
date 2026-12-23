@@ -54,11 +54,19 @@ impl Mihoto {
         Ok(StageStatus::Installed)
     }
 
+    // Init can install a different unit after staging the config. Recheck the loaded
+    // account even when the service is already running and enabled.
+    pub(crate) fn sync_service_config_owner(&self, program: &Path) -> Result<()> {
+        self.repair_config_owner(Systemctl::service_owner(program, "mihomo.service")?)
+    }
+
     /// Enable and start mihomo.service, ensuring both autostart and current-session state.
     ///
     /// Always enables mihomo.service so it survives reboots, even if it was already running but
     /// not enabled (e.g. started manually after a previous failed init).
     pub async fn ensure_service_running(&self) -> Result<StageStatus> {
+        let program = Path::new("systemctl");
+        self.sync_service_config_owner(program)?;
         let is_active = Systemctl::is_active("mihomo.service");
         let is_enabled = Systemctl::is_enabled("mihomo.service");
 
@@ -69,7 +77,6 @@ impl Mihoto {
         }
 
         if !is_active {
-            let program = Path::new("systemctl");
             let restarts =
                 Systemctl::property_u64_with_program(program, "mihomo.service", "NRestarts")?;
             Systemctl::with_program(program)

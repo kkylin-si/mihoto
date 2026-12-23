@@ -287,6 +287,7 @@ mod tests {
         let snapshot = mihoto.snapshot_path();
         let source = dir.path().join("source.yaml");
         fs::write(&source, "rules: []\n").unwrap();
+        let program = super::super::tests::fake_systemctl(dir.path(), 0);
         for existing in [false, true] {
             if existing {
                 fs::write(target, "port: 1234\n").unwrap();
@@ -295,7 +296,7 @@ mod tests {
             let staged = mihoto
                 .stage_config(Some(private_copy(&source, dir.path()).unwrap()))
                 .unwrap();
-            let mut backup = mihoto.prepare_config_install(staged, None).unwrap();
+            let mut backup = mihoto.prepare_config_install(staged, &program).unwrap();
             backup.install().unwrap();
             for file in &backup.installed {
                 if let Some(file) = &file.previous {
@@ -330,7 +331,10 @@ mod tests {
         write_executable(Path::new(&mihoto.mihomo_target_binary_path), "exit 0");
         fs::remove_file(staged.effective.path()).unwrap();
         let error = mihoto
-            .validate_and_install_config(staged, None)
+            .validate_and_install_config(
+                staged,
+                &super::super::tests::fake_systemctl(dir.path(), 0),
+            )
             .unwrap_err();
         assert!(error.to_string().contains("failed to install"));
         assert_eq!(fs::read_to_string(snapshot).unwrap(), "port: 123\n");
@@ -404,7 +408,7 @@ impl Mihoto {
     ) -> Result<UpdateOutcome> {
         let was_active =
             Systemctl::try_is_active_with_program(systemctl_program, "mihomo.service")?;
-        let backup = self.update_config(client, Some(systemctl_program)).await?;
+        let backup = self.update_config(client, systemctl_program).await?;
         if !was_active {
             return Ok(UpdateOutcome::KeptInactive);
         }
@@ -515,7 +519,7 @@ impl Mihoto {
     fn validate_and_install_config(
         &self,
         staged: StagedConfig,
-        program: Option<&Path>,
+        program: &Path,
     ) -> Result<ConfigTransaction> {
         self.validate_mihomo_config(staged.effective.path())?;
         let mut transaction = self.prepare_config_install(staged, program)?;
@@ -531,12 +535,9 @@ impl Mihoto {
     pub(super) fn prepare_config_install(
         &self,
         staged: StagedConfig,
-        program: Option<&Path>,
+        program: &Path,
     ) -> Result<ConfigTransaction> {
-        // Init installs its own root unit later. Updates and apply use the loaded unit.
-        let owner = program
-            .map(|p| Systemctl::service_owner(p, "mihomo.service"))
-            .transpose()?;
+        let owner = Systemctl::service_owner(program, "mihomo.service")?;
         let target = Path::new(&self.mihomo_target_config_path);
         let mut transaction = ConfigTransaction {
             had_previous_config: target.try_exists()?,
@@ -549,19 +550,21 @@ impl Mihoto {
             transaction.prepare(snapshot, &self.snapshot_path(), None)?;
         }
         if transaction.had_previous_config && same_config(target, staged.effective.path())? {
-            use std::os::unix::fs::OpenOptionsExt;
-            let file = fs::File::options()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(target)?;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            if let Some(owner) = owner {
-                set_config_owner(&file, owner)?;
-            }
+            self.repair_config_owner(owner)?;
         } else {
-            transaction.prepare(staged.effective, target, owner)?;
+            transaction.prepare(staged.effective, target, Some(owner))?;
         }
         Ok(transaction)
+    }
+
+    pub(super) fn repair_config_owner(&self, owner: ServiceOwner) -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.mihomo_target_config_path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        set_config_owner(&file, owner)
     }
 
     /// Reuse the subscription snapshot unless it is missing or init was forced.
@@ -570,6 +573,7 @@ impl Mihoto {
         client: &Client,
         force: bool,
         staged_binary: Option<&mut StagedBinary>,
+        program: &Path,
     ) -> Result<(StageStatus, Option<ConfigTransaction>)> {
         let staged = if !force && self.snapshot_path().try_exists()? {
             self.ensure_config_root_secure()?;
@@ -583,7 +587,7 @@ impl Mihoto {
             binary.config = Some(staged);
             return Ok((StageStatus::Installed, None));
         }
-        let backup = self.validate_and_install_config(staged, None)?;
+        let backup = self.validate_and_install_config(staged, program)?;
         if backup.installed.is_empty() {
             Ok((
                 StageStatus::Skipped("config already current".to_string()),
@@ -597,7 +601,7 @@ impl Mihoto {
     pub(super) async fn update_config(
         &self,
         client: &Client,
-        program: Option<&Path>,
+        program: &Path,
     ) -> Result<ConfigTransaction> {
         let staged = self.stage_downloaded_config(client, None).await?;
         let backup = self.validate_and_install_config(staged, program)?;
@@ -634,7 +638,7 @@ impl Mihoto {
         }
         self.ensure_config_root_secure()?;
         let backup =
-            self.validate_and_install_config(self.stage_config(None)?, Some(systemctl_program))?;
+            self.validate_and_install_config(self.stage_config(None)?, systemctl_program)?;
         let message = if backup.installed.is_empty() {
             "Mihomo configuration unchanged"
         } else {

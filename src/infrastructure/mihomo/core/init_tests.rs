@@ -38,7 +38,7 @@ impl InitOperations for Sandbox {
         binary: Option<&mut StagedBinary>,
     ) -> Result<(StageStatus, Option<ConfigTransaction>)> {
         self.app
-            .ensure_subscription_config(&self.client, force, binary)
+            .ensure_subscription_config(&self.client, force, binary, &self.program)
             .await
     }
 
@@ -76,6 +76,7 @@ impl InitOperations for Sandbox {
     }
 
     async fn ensure_service_running(&self) -> Result<StageStatus> {
+        self.app.sync_service_config_owner(&self.program)?;
         Systemctl::with_program(&self.program)
             .enable("mihomo.service")
             .execute()?;
@@ -173,7 +174,7 @@ case "$1" in
         fi
         exit 6 ;;
     daemon-reload) test ! -e block-restore ;;
-    show) echo 0 ;;
+    show) if [ "$3" = -p ]; then printf 'User=%s\nGroup=%s\n' "$(id -u)" "$(id -g)"; else echo 0; fi ;;
     stop|restart|reset-failed) exit 0 ;;
     *) exit 9 ;;
 esac

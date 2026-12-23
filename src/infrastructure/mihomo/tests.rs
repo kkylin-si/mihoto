@@ -11,7 +11,7 @@ use wiremock::{
     Mock, MockServer, ResponseTemplate,
 };
 
-fn fake_systemctl(dir: &Path, query_exit: i32) -> PathBuf {
+pub(super) fn fake_systemctl(dir: &Path, query_exit: i32) -> PathBuf {
     command_script(
         dir,
         "systemctl",
@@ -128,7 +128,10 @@ async fn invalid_remote_config_does_not_replace_existing_config() {
         ..Config::default()
     };
     let mihoto = Mihoto::from_config(config);
-    assert!(mihoto.update_config(&Client::new(), None).await.is_err());
+    assert!(mihoto
+        .update_config(&Client::new(), &fake_systemctl(dir.path(), 0))
+        .await
+        .is_err());
     assert_eq!(fs::read_to_string(config_path).unwrap(), original);
     assert!(!mihoto.snapshot_path().exists());
 }
@@ -159,7 +162,10 @@ async fn semantically_invalid_remote_config_does_not_replace_existing_config() {
     let mihoto = Mihoto::from_config(config);
     fs::write(mihoto.snapshot_path(), "rules: []\n").unwrap();
 
-    assert!(mihoto.update_config(&Client::new(), None).await.is_err());
+    assert!(mihoto
+        .update_config(&Client::new(), &fake_systemctl(dir.path(), 0))
+        .await
+        .is_err());
     assert_eq!(fs::read_to_string(config_path).unwrap(), original);
     let calls = fs::read_to_string(dir.path().join("mihomo.log")).unwrap();
     assert!(calls.contains("-t"));
@@ -416,7 +422,10 @@ async fn updated_remote_config_is_private() {
         ..Config::default()
     };
     let mihoto = Mihoto::from_config(config);
-    mihoto.update_config(&Client::new(), None).await.unwrap();
+    mihoto
+        .update_config(&Client::new(), &fake_systemctl(dir.path(), 0))
+        .await
+        .unwrap();
     for path in [dir.path().join("config.yaml"), mihoto.snapshot_path()] {
         assert_eq!(
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
@@ -490,7 +499,7 @@ async fn service_owns_new_unchanged_and_restored_config_only() {
             std::os::unix::fs::chown(&target, Some(writer.0), Some(writer.1)).unwrap();
         }
         fs::write(&source, format!("mixed-port: {port}\n")).unwrap();
-        let transaction = mihoto.update_config(&client, Some(&program)).await.unwrap();
+        let transaction = mihoto.update_config(&client, &program).await.unwrap();
         assert_eq!(owner(&target), service);
         assert_eq!(owner(&mihoto.snapshot_path()), writer);
         if port == 7891 {
@@ -500,6 +509,67 @@ async fn service_owns_new_unchanged_and_restored_config_only() {
             assert!(fs::read_to_string(&target).unwrap().contains("7890"));
         }
     }
+}
+
+#[tokio::test]
+async fn init_and_apply_use_the_loaded_service_owner_even_for_unchanged_yaml() {
+    use nix::unistd::{Gid, Uid};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mihoto = local_install(root);
+    let client = Client::new();
+    let target = root.join("config.yaml");
+    let writer = (Uid::effective().as_raw(), Gid::effective().as_raw());
+    let service = if Uid::effective().is_root() {
+        (65534, 65533)
+    } else {
+        writer
+    };
+    let program = command_script(
+        root,
+        "systemctl",
+        r#"
+case "$1" in
+    show) if [ "$3" = -p ]; then cat owner; else echo 0; fi ;;
+    restart) test "$(stat -c '%u:%g' config.yaml)" = "$(cat expected)" ;;
+    is-active) exit 0 ;;
+    *) exit 1 ;;
+esac"#,
+    );
+    let set_account = |(uid, gid)| {
+        fs::write(root.join("owner"), format!("User={uid}\nGroup={gid}\n")).unwrap();
+        fs::write(root.join("expected"), format!("{uid}:{gid}")).unwrap();
+    };
+    let check = |expected| {
+        let meta = fs::metadata(&target).unwrap();
+        assert_eq!((meta.uid(), meta.gid()), expected);
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        let snapshot = fs::metadata(mihoto.snapshot_path()).unwrap();
+        assert_eq!((snapshot.uid(), snapshot.gid()), writer);
+    };
+    fs::write(root.join("source.yaml"), "mixed-port: 7890\n").unwrap();
+    set_account(service);
+    mihoto
+        .ensure_subscription_config(&client, true, None, &program)
+        .await
+        .unwrap();
+    check(service);
+    // Init may have replaced the unit and reloaded systemd since staging.
+    set_account(writer);
+    mihoto.sync_service_config_owner(&program).unwrap();
+    check(writer);
+    set_account(service);
+    mihoto
+        .ensure_subscription_config(&client, false, None, &program)
+        .await
+        .unwrap();
+    check(service);
+    set_account(writer);
+    mihoto
+        .apply_with_program("/etc/mihoto.toml", &program, Duration::ZERO)
+        .await
+        .unwrap();
+    check(writer);
 }
 
 #[tokio::test]
@@ -566,7 +636,7 @@ async fn managed_config_cannot_be_promoted_to_a_subscription() {
     fs::write(&target, "mixed-port: 7890\n").unwrap();
     std::os::unix::fs::symlink(&target, root.join("source.yaml")).unwrap();
     let error = mihoto
-        .update_config(&Client::new(), None)
+        .update_config(&Client::new(), &fake_systemctl(root, 0))
         .await
         .unwrap_err();
     assert!(error
@@ -604,7 +674,7 @@ async fn offline_apply_removes_deleted_fields_sections_and_the_last_override() {
     .mihomo_config;
     let client = Client::new();
     mihoto
-        .ensure_subscription_config(&client, false, None)
+        .ensure_subscription_config(&client, false, None, &program)
         .await
         .unwrap();
     fs::remove_file(source).unwrap();
@@ -643,7 +713,7 @@ async fn offline_apply_removes_deleted_fields_sections_and_the_last_override() {
     assert_eq!(fs::metadata(&target).unwrap().ino(), inode);
     assert!(matches!(
         mihoto
-            .ensure_subscription_config(&client, false, None)
+            .ensure_subscription_config(&client, false, None, &program)
             .await
             .unwrap(),
         (StageStatus::Skipped(_), None)
@@ -669,12 +739,12 @@ async fn refresh_tracks_masked_upstream_changes_without_replacing_effective_yaml
     mihoto.config.mihomo_config.mixed_port = Some(7890);
     fs::write(&source, "mixed-port: 1\n").unwrap();
     let program = fake_systemctl(root, 0);
-    mihoto.update_config(&client, Some(&program)).await.unwrap();
+    mihoto.update_config(&client, &program).await.unwrap();
     let equivalent = "# keep formatting\n{mixed-port: 7890}\n";
     fs::write(&target, equivalent).unwrap();
     let inode = fs::metadata(&target).unwrap().ino();
     fs::write(&source, "mixed-port: 2\n").unwrap();
-    mihoto.update_config(&client, Some(&program)).await.unwrap();
+    mihoto.update_config(&client, &program).await.unwrap();
     assert_eq!(fs::metadata(&target).unwrap().ino(), inode);
     assert_eq!(fs::read_to_string(&target).unwrap(), equivalent);
     fs::remove_file(&source).unwrap();
@@ -691,7 +761,7 @@ async fn refresh_tracks_masked_upstream_changes_without_replacing_effective_yaml
         "mixed-port: 2\n"
     );
     mihoto
-        .ensure_subscription_config(&client, false, None)
+        .ensure_subscription_config(&client, false, None, &program)
         .await
         .unwrap();
     assert_eq!(fs::read_to_string(&target).unwrap(), "mixed-port: 2\n");
@@ -719,11 +789,11 @@ async fn invalid_controller_stops_init_apply_and_update_before_install_or_restar
 
     for error in [
         mihoto
-            .ensure_subscription_config(&client, false, None)
+            .ensure_subscription_config(&client, false, None, &systemctl)
             .await
             .unwrap_err(),
         mihoto
-            .ensure_subscription_config(&client, true, None)
+            .ensure_subscription_config(&client, true, None, &systemctl)
             .await
             .unwrap_err(),
         mihoto
@@ -787,7 +857,7 @@ async fn local_tun_overrides_apply_to_installed_and_refreshed_subscriptions() {
 
     let client = Client::new();
     mihoto
-        .ensure_subscription_config(&client, false, None)
+        .ensure_subscription_config(&client, false, None, &systemctl)
         .await
         .unwrap();
     assert_eq!(
@@ -807,7 +877,7 @@ async fn local_tun_overrides_apply_to_installed_and_refreshed_subscriptions() {
     fs::remove_file(&config_yaml).unwrap();
     fs::remove_file(&source).unwrap();
     mihoto
-        .ensure_subscription_config(&client, false, None)
+        .ensure_subscription_config(&client, false, None, &systemctl)
         .await
         .unwrap();
     let value: serde_yaml::Value = serde_yaml::from_str(&effective()).unwrap();
@@ -842,17 +912,11 @@ async fn local_tun_overrides_apply_to_installed_and_refreshed_subscriptions() {
     assert_eq!(calls.matches("restart mihomo.service").count(), 2);
 
     fs::write(&source, "port: [").unwrap();
-    assert!(mihoto
-        .update_config(&client, Some(&systemctl))
-        .await
-        .is_err());
+    assert!(mihoto.update_config(&client, &systemctl).await.is_err());
     assert_eq!(effective(), working);
     assert_eq!(fs::read_to_string(&source).unwrap(), "port: [");
     fs::remove_file(source).unwrap();
-    assert!(mihoto
-        .update_config(&client, Some(&systemctl))
-        .await
-        .is_err());
+    assert!(mihoto.update_config(&client, &systemctl).await.is_err());
     assert_eq!(effective(), working);
     assert_eq!(fs::read_to_string(mihoto.snapshot_path()).unwrap(), updated);
 }

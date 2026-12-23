@@ -169,12 +169,7 @@ impl Mihoto {
         let mut backup = CoreInstallBackup {
             binary: backup_file(target)?,
             config: config
-                .map(|staged| {
-                    self.prepare_config_install(
-                        staged,
-                        (mode == InstallMode::Update).then_some(systemctl_program),
-                    )
-                })
+                .map(|staged| self.prepare_config_install(staged, systemctl_program))
                 .transpose()?,
             service,
             was_active,
@@ -237,15 +232,28 @@ impl Mihoto {
         if let Err(error) = binary {
             errors.push(format!("{error:#}"));
         }
+        let restoring_init_config = backup.service.is_some() && backup.config.is_some();
         if let Some(config) = backup.config {
             if let Err(error) = config.restore() {
                 errors.push(format!("{error:#}"));
             }
         }
-        let files_restored = errors.is_empty();
+        let mut files_restored = errors.is_empty();
         let unit_ready = backup.service.is_none_or(|service| {
             self.restore_service_backup(service, systemctl_program, &mut errors)
         });
+        // An unchanged YAML has no backup inode. Undo an ownership change made
+        // for the replacement unit before restarting the restored one.
+        if restoring_init_config
+            && files_restored
+            && unit_ready
+            && Path::new(&self.mihomo_target_config_path).exists()
+        {
+            if let Err(error) = self.sync_service_config_owner(systemctl_program) {
+                files_restored = false;
+                errors.push(format!("failed to restore config ownership: {error:#}"));
+            }
+        }
         if backup.was_active && files_restored && unit_ready {
             if let Err(error) = Systemctl::with_program(systemctl_program)
                 .reset_failed("mihomo.service")
@@ -655,16 +663,16 @@ mod tests {
         let BinaryPlan::Install(mut handle) = plan else {
             panic!("missing target should schedule installation");
         };
+        let program = service(dir.path(), false, "");
         assert!(matches!(
             mihoto
-                .ensure_subscription_config(&client, false, Some(&mut handle))
+                .ensure_subscription_config(&client, false, Some(&mut handle), &program)
                 .await
                 .unwrap(),
             (StageStatus::Installed, None)
         ));
         assert!(!target.exists());
         assert!(!mihoto.snapshot_path().exists());
-        let program = service(dir.path(), false, "");
         mihoto
             .install_binary_with_program(handle, &program, Duration::ZERO, InstallMode::Init)
             .await
@@ -878,8 +886,9 @@ esac
         mihoto.config.config_url = reqwest::Url::from_file_path(&subscription).unwrap().into();
 
         let mut staged = mihoto.stage_binary(&archive(&candidate(0))).unwrap();
+        let program = service(dir.path(), true, "");
         mihoto
-            .ensure_subscription_config(&Client::new(), true, Some(&mut staged))
+            .ensure_subscription_config(&Client::new(), true, Some(&mut staged), &program)
             .await
             .unwrap();
         assert_eq!(
@@ -890,7 +899,6 @@ esac
             fs::read_to_string(&snapshot).unwrap(),
             "# old subscription\nrules: []\n"
         );
-        let program = service(dir.path(), true, "");
         let backup = mihoto
             .install_binary_with_program(staged, &program, Duration::ZERO, InstallMode::Init)
             .await
@@ -1094,7 +1102,7 @@ esac
                 .stage_binary(&archive(&candidate(validation_exit)))
                 .unwrap();
             mihoto
-                .ensure_subscription_config(&Client::new(), false, Some(&mut staged))
+                .ensure_subscription_config(&Client::new(), false, Some(&mut staged), &program)
                 .await
                 .unwrap();
             let result = mihoto
